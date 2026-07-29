@@ -20,12 +20,21 @@ jobs:
         with:
           go-version: "1.23.x"
 
+      - name: Test
+        shell: pwsh
+        run: go test ./...
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
       - name: Build release
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          if ([string]::IsNullOrWhiteSpace($version)) {
-            $version = "1.0.0"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $version = "1.1.0-dev"
           }
           .\build.ps1 -Version $version
 
@@ -36,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" `
+            ".\dist\forcey-setup-x64.exe" `
             ".\dist\forcey-windows-x64.zip" `
             ".\dist\SHA256SUMS.txt" `
             --title "forcey ${{ github.ref_name }}" `
