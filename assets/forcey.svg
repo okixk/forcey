@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="gold" x1="62" y1="44" x2="186" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff6ad"/>
+      <stop offset="0.46" stop-color="#ffd84d"/>
+      <stop offset="1" stop-color="#f3a712"/>
+    </linearGradient>
+    <linearGradient id="smallGold" x1="158" y1="35" x2="224" y2="205" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fffbd7"/>
+      <stop offset="1" stop-color="#ffc82f"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Original Forcey sparkle mark. The artwork is built from simple custom
+       geometry and does not reuse Microsoft, Google, or another icon set. -->
+  <path d="M111 32
+           C120 87 143 110 198 119
+           C143 128 120 151 111 206
+           C102 151 79 128 24 119
+           C79 110 102 87 111 32Z"
+        fill="url(#gold)" stroke="#6f4700" stroke-width="7" stroke-linejoin="round" paint-order="stroke fill"/>
+
+  <path d="M196 28
+           C200 53 211 64 236 68
+           C211 72 200 83 196 108
+           C192 83 181 72 156 68
+           C181 64 192 53 196 28Z"
+        fill="url(#smallGold)" stroke="#6f4700" stroke-width="5" stroke-linejoin="round" paint-order="stroke fill"/>
+
+  <path d="M198 139
+           C203 169 216 182 246 187
+           C216 192 203 205 198 235
+           C193 205 180 192 150 187
+           C180 182 193 169 198 139Z"
+        fill="url(#smallGold)" stroke="#6f4700" stroke-width="5" stroke-linejoin="round" paint-order="stroke fill"/>
+</svg>

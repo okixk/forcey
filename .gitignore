@@ -3,3 +3,5 @@ dist/
 *.zip
 .vs/
 .vscode/
+qa/windows11/artifacts/
+qa/windows11/baseline-forcey.exe

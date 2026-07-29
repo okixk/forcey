@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,15 +32,24 @@ const (
 )
 
 type options struct {
-	yes         bool
-	dryRun      bool
-	allowSystem bool
-	elevated    bool
-	confirmed   bool
-	help        bool
-	showVersion bool
-	showLicense bool
-	targets     []string
+	yes          bool // accepted as a backwards-compatible no-op
+	permanent    bool
+	dryRun       bool
+	allowSystem  bool
+	killBlockers bool
+	noProgress   bool
+	background   bool
+	elevated     bool
+	statusFile   string
+	responseFile string
+	cancelFile   string
+	cancelToken  string
+	timingFile   string
+	launcherPID  int
+	help         bool
+	showVersion  bool
+	showLicense  bool
+	targets      []string
 }
 
 type handleLock struct {
@@ -69,21 +78,50 @@ type shellExecuteInfo struct {
 }
 
 var (
-	shell32              = syscall.NewLazyDLL("shell32.dll")
-	kernel32             = syscall.NewLazyDLL("kernel32.dll")
-	procIsUserAnAdmin    = shell32.NewProc("IsUserAnAdmin")
-	procShellExecuteExW  = shell32.NewProc("ShellExecuteExW")
-	procWaitForSingleObj = kernel32.NewProc("WaitForSingleObject")
-	procGetExitCode      = kernel32.NewProc("GetExitCodeProcess")
-	procCloseHandle      = kernel32.NewProc("CloseHandle")
-	procGetFileAttrs     = kernel32.NewProc("GetFileAttributesW")
+	shell32                 = syscall.NewLazyDLL("shell32.dll")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	procIsUserAnAdmin       = shell32.NewProc("IsUserAnAdmin")
+	procShellExecuteExW     = shell32.NewProc("ShellExecuteExW")
+	procWaitForSingleObj    = kernel32.NewProc("WaitForSingleObject")
+	procGetExitCode         = kernel32.NewProc("GetExitCodeProcess")
+	procCloseHandle         = kernel32.NewProc("CloseHandle")
+	procGetFileAttrs        = kernel32.NewProc("GetFileAttributesW")
+	procSetFileAttrs        = kernel32.NewProc("SetFileAttributesW")
+	activeCancellationCheck func() bool
 )
+
+type timingEvent struct {
+	Name           string `json:"name"`
+	AtMilliseconds int64  `json:"atMilliseconds"`
+}
+
+var timingStarted time.Time
+var timingEvents []timingEvent
+
+func timingMark(name string) {
+	if !timingStarted.IsZero() {
+		timingEvents = append(timingEvents, timingEvent{Name: name, AtMilliseconds: time.Since(timingStarted).Milliseconds()})
+	}
+}
+func writeTimings(path string) {
+	if path == "" {
+		return
+	}
+	contents, err := json.MarshalIndent(timingEvents, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(path, contents, 0o600)
+	}
+}
 
 func main() {
 	os.Exit(run())
 }
 
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "context-menu" {
+		return runContextMenu(os.Args[2:])
+	}
+
 	opts, err := parseOptions(os.Args[1:])
 	if err != nil {
 		fail(err.Error())
@@ -105,6 +143,17 @@ func run() int {
 		return 0
 	}
 
+	if opts.launcherPID == 0 {
+		opts.launcherPID = os.Getppid()
+	}
+
+	reporter := newProgressReporter(opts.statusFile, opts.background, opts.noProgress)
+	defer reporter.close()
+	timingStarted, timingEvents = time.Now(), nil
+	defer writeTimings(opts.timingFile)
+	activeCancellationCheck = func() bool { return cancellationRequested(opts) }
+	defer func() { activeCancellationCheck = nil }()
+
 	targets, err := resolveTargets(opts.targets)
 	if err != nil {
 		fail(err.Error())
@@ -113,12 +162,21 @@ func run() int {
 
 	if len(targets) == 0 {
 		info("Nothing to delete.")
+		reporter.complete(0, "Nothing to delete")
 		return 0
 	}
 
 	if err := validateTargets(targets, opts.allowSystem); err != nil {
 		fail(err.Error())
 		return 4
+	}
+	// One authoritative, reparse-safe scan drives UI totals and later recovery
+	// work.  It is deliberately done once per job, never once per force level.
+	timingMark("scan:start")
+	scanDeletionTargets(targets)
+	timingMark("scan:complete")
+	if cancellationRequested(opts) {
+		return cancelled(reporter)
 	}
 
 	fmt.Println()
@@ -130,88 +188,107 @@ func run() int {
 	if opts.dryRun {
 		fmt.Println()
 		info("Dry-run force ladder:")
-		fmt.Println("  1. Normal deletion")
-		fmt.Println("  2. Clear restrictive attributes")
-		fmt.Println("  3. Elevate only if still required")
-		fmt.Println("  4. Retry as administrator")
-		fmt.Println("  5. Reset permissions")
-		fmt.Println("  6. Take ownership and grant access")
-		fmt.Println("  7. Close locking handles as the final step")
+		for level := 1; level <= 7; level++ {
+			fmt.Printf("  %d. %s\n", level, levelDescription(level, opts.permanent))
+		}
 		info("Nothing was changed.")
+		reporter.complete(0, "Dry run completed")
 		return 0
 	}
 
-	if !opts.confirmed && !opts.yes {
-		warn(fmt.Sprintf("This permanently deletes %d target(s).", len(targets)))
-		fmt.Print("Type DELETE to continue: ")
-		reader := bufio.NewReader(os.Stdin)
-		answer, _ := reader.ReadString('\n')
-		if strings.TrimSpace(answer) != "DELETE" {
-			info("Cancelled.")
-			return 0
-		}
+	if opts.permanent {
+		warn("Permanent mode enabled: the Recycle Bin will be bypassed.")
+	} else {
+		info("Safe mode: targets will be moved to the Recycle Bin.")
 	}
 
 	leaveTargetDirectory(targets)
+	removeAction := func(items []string) {
+		removeTargets(items, opts.permanent)
+	}
 
 	if !opts.elevated {
-		remaining := runLevel(1, "normal deletion", targets, func(items []string) {
-			deleteTargets(items)
-		})
+		remaining := runLevel(1, levelDescription(1, opts.permanent), targets, removeAction)
+		if cancellationRequested(opts) {
+			return cancelled(reporter)
+		}
 		if len(remaining) == 0 {
-			return success(targets, 1)
+			return success(targets, 1, opts.permanent)
 		}
 
-		remaining = runLevel(2, "clearing restrictive attributes", remaining, func(items []string) {
+		remaining = runLevel(2, levelDescription(2, opts.permanent), remaining, func(items []string) {
 			clearAttributes(items)
-			deleteTargets(items)
+			removeAction(items)
 		})
+		if cancellationRequested(opts) {
+			return cancelled(reporter)
+		}
 		if len(remaining) == 0 {
-			return success(targets, 2)
+			return success(targets, 2, opts.permanent)
 		}
 
 		if !isAdministrator() {
 			printDeleted(targets, remaining)
-			return elevate(remaining, opts.allowSystem)
+			return elevate(remaining, opts)
 		}
 
 		targets = remaining
 	}
 
-	remaining := runLevel(3, "normal deletion with administrator rights", targets, func(items []string) {
-		deleteTargets(items)
-	})
+	remaining := runLevel(3, levelDescription(3, opts.permanent), targets, removeAction)
+	if cancellationRequested(opts) {
+		return cancelled(reporter)
+	}
 	if len(remaining) == 0 {
-		return success(targets, 3)
+		return success(targets, 3, opts.permanent)
 	}
 
-	remaining = runLevel(4, "administrator attribute cleanup", remaining, func(items []string) {
+	remaining = runLevel(4, levelDescription(4, opts.permanent), remaining, func(items []string) {
 		clearAttributes(items)
-		deleteTargets(items)
+		removeAction(items)
 	})
+	if cancellationRequested(opts) {
+		return cancelled(reporter)
+	}
 	if len(remaining) == 0 {
-		return success(targets, 4)
+		return success(targets, 4, opts.permanent)
 	}
 
-	remaining = runLevel(5, "resetting permissions", remaining, func(items []string) {
+	remaining = runLevel(5, levelDescription(5, opts.permanent), remaining, func(items []string) {
 		resetPermissions(items)
 		clearAttributes(items)
-		deleteTargets(items)
+		removeAction(items)
 	})
+	if cancellationRequested(opts) {
+		return cancelled(reporter)
+	}
 	if len(remaining) == 0 {
-		return success(targets, 5)
+		return success(targets, 5, opts.permanent)
 	}
 
-	remaining = runLevel(6, "taking ownership and granting deletion access", remaining, func(items []string) {
+	remaining = runLevel(6, levelDescription(6, opts.permanent), remaining, func(items []string) {
 		grantDeletionAccess(items)
 		clearAttributes(items)
-		deleteTargets(items)
+		removeAction(items)
 	})
+	if cancellationRequested(opts) {
+		return cancelled(reporter)
+	}
 	if len(remaining) == 0 {
-		return success(targets, 6)
+		return success(targets, 6, opts.permanent)
 	}
 
-	stage(7, "closing locking handles")
+	stage(7, levelDescription(7, opts.permanent))
+	info("Waiting briefly for transient file handles to close before checking blockers.")
+	time.Sleep(750 * time.Millisecond)
+	grantDeletionAccess(remaining)
+	clearAttributes(remaining)
+	removeAction(remaining)
+	remaining = existingTargets(remaining)
+	if len(remaining) == 0 {
+		return success(targets, 7, opts.permanent)
+	}
+
 	handleExe, err := getHandleExecutable()
 	if err != nil {
 		printResults(targets, remaining)
@@ -224,31 +301,36 @@ func run() int {
 		info("No matching open handles were found.")
 	} else {
 		warn(fmt.Sprintf("Found %d unique locking handle(s).", len(locks)))
-		for _, lock := range locks {
-			fmt.Printf("  %s (PID %d), handle %s: %s\n", lock.process, lock.pid, lock.handle, lock.path)
-		}
 	}
 
-	if hasCriticalLock(locks) && !opts.allowSystem {
-		printResults(targets, remaining)
-		fail("A critical Windows process holds at least one target. Use --allow-system only if you explicitly accept system instability.")
-		return 6
+	eligible, protected := classifyBlockingProcesses(locks, opts.launcherPID)
+	approvedTermination := askToTerminateBlockers(opts, eligible, protected)
+	terminationFailures := 0
+	if approvedTermination {
+		terminationFailures = terminateBlockingProcesses(eligible, opts.launcherPID)
+		time.Sleep(500 * time.Millisecond)
+		grantDeletionAccess(remaining)
+		clearAttributes(remaining)
+		removeAction(remaining)
 	}
-
-	closeLocks(handleExe, locks)
-	time.Sleep(250 * time.Millisecond)
-	grantDeletionAccess(remaining)
-	clearAttributes(remaining)
-	deleteTargets(remaining)
 	remaining = existingTargets(remaining)
 	printResults(targets, remaining)
 
 	if len(remaining) > 0 {
-		fail(fmt.Sprintf("%d target(s) survived every force level.", len(remaining)))
+		message := fmt.Sprintf("%d target(s) survived every force level.", len(remaining))
+		if len(eligible) > 0 && !approvedTermination {
+			message = fmt.Sprintf("%d target(s) remain because blocking applications were not terminated.", len(remaining))
+		} else if terminationFailures > 0 {
+			message = fmt.Sprintf("%d target(s) remain because one or more blocking applications could not be terminated safely.", len(remaining))
+		} else if len(protected) > 0 {
+			message = fmt.Sprintf("%d target(s) remain because protected processes were not terminated.", len(remaining))
+		}
+		fail(message)
 		return 7
 	}
 
-	fmt.Println("✨ forcey deleted everything at force level 7. Brutally, but only when needed.")
+	reporter.complete(0, completionMessage(opts.permanent, 7))
+	fmt.Printf("✨ %s Blocking applications were only terminated after approval.\n", successMessage(opts.permanent, 7))
 	return 0
 }
 
@@ -256,7 +338,8 @@ func parseOptions(args []string) (options, error) {
 	var opts options
 	flagsEnabled := true
 
-	for _, arg := range args {
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
 		if flagsEnabled && arg == "--" {
 			flagsEnabled = false
 			continue
@@ -265,15 +348,45 @@ func parseOptions(args []string) (options, error) {
 		if flagsEnabled && strings.HasPrefix(arg, "-") {
 			switch arg {
 			case "-y", "--yes":
+				// Kept so older scripts continue to work. Forcey no longer asks for
+				// a typed DELETE confirmation.
 				opts.yes = true
+			case "-f", "--force", "--permanent":
+				opts.permanent = true
 			case "-n", "--dry-run":
 				opts.dryRun = true
 			case "--allow-system":
 				opts.allowSystem = true
+			case "--kill-blockers":
+				opts.killBlockers = true
+			case "--no-progress":
+				opts.noProgress = true
+			case "--background":
+				opts.background = true
 			case "--elevated":
 				opts.elevated = true
-			case "--confirmed":
-				opts.confirmed = true
+			case "--status-file", "--response-file", "--cancel-file", "--cancel-token", "--timing-file", "--launcher-pid":
+				if index+1 >= len(args) {
+					return opts, fmt.Errorf("%s requires a value", arg)
+				}
+				index++
+				if arg == "--status-file" {
+					opts.statusFile = args[index]
+				} else if arg == "--response-file" {
+					opts.responseFile = args[index]
+				} else if arg == "--cancel-file" {
+					opts.cancelFile = args[index]
+				} else if arg == "--cancel-token" {
+					opts.cancelToken = args[index]
+				} else if arg == "--timing-file" {
+					opts.timingFile = args[index]
+				} else {
+					pid, parseErr := strconv.Atoi(args[index])
+					if parseErr != nil || pid <= 0 {
+						return opts, fmt.Errorf("--launcher-pid requires a positive process ID")
+					}
+					opts.launcherPID = pid
+				}
 			case "-h", "--help":
 				opts.help = true
 			case "-v", "--version":
@@ -299,27 +412,42 @@ func parseOptions(args []string) (options, error) {
 func printHelp() {
 	fmt.Printf(`forcey %s
 
-A cute command for progressively deleting stubborn files and directories on Windows.
+A safer command for removing stubborn files and directories on Windows.
 
 Usage:
   forcey <path> [<path> ...]
-  forcey <path> [<path> ...] --yes
+  forcey -f <path> [<path> ...]
   forcey <path> [<path> ...] --dry-run
 
+Default behavior:
+  Targets are moved to the Recycle Bin. Forcey only bypasses the Recycle Bin
+  when -f/--force is explicitly supplied.
+
 Options:
-  -y, --yes           Skip the DELETE confirmation
-  -n, --dry-run       Show the plan without changing anything
-      --allow-system  Permit protected Windows locations and critical handles
-  -v, --version       Show the version
-      --license       Show the license notice
-  -h, --help          Show this help
+  -f, --force          Permanently delete and bypass the Recycle Bin
+  -n, --dry-run        Show the escalation plan without changing anything
+      --kill-blockers  Explicitly terminate eligible blockers at the final level
+      --allow-system   Permit protected Windows target locations
+      --no-progress    Disable the interactive progress line
+  -v, --version        Show the version
+      --license        Show the license notice
+  -h, --help           Show this help
+
+Explorer integration:
+  forcey context-menu install
+  forcey context-menu remove
+  forcey context-menu status
 
 Examples:
   forcey .\stubborn-folder
   forcey .\folder-one ".\folder two" .\locked-file.exe
-  forcey C:\Temp\old-folder --yes
+  forcey -f C:\Temp\old-folder
+  forcey context-menu install
 
-Deletion is permanent and bypasses the Recycle Bin.
+The Explorer command always uses the safe Recycle Bin mode. Blocking
+applications are only terminated after a separate confirmation, unless
+--kill-blockers was explicitly supplied. Protected Windows processes are
+never terminated.
 Licensed under GNU AGPL v3.0 only.
 `, version)
 }
@@ -366,7 +494,28 @@ func resolveTargets(rawTargets []string) ([]string, error) {
 		targets = append(targets, clean)
 	}
 
-	return targets, nil
+	return removeNestedTargets(targets), nil
+}
+
+func removeNestedTargets(targets []string) []string {
+	ordered := append([]string(nil), targets...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return len(ordered[i]) < len(ordered[j])
+	})
+	filtered := make([]string, 0, len(ordered))
+	for _, target := range ordered {
+		redundant := false
+		for _, parent := range filtered {
+			if sameOrInside(target, parent) {
+				redundant = true
+				break
+			}
+		}
+		if !redundant {
+			filtered = append(filtered, target)
+		}
+	}
+	return filtered
 }
 
 func expandWindowsEnvironment(value string) string {
@@ -490,16 +639,6 @@ func runLevel(level int, description string, targets []string, action func([]str
 	return existingTargets(targets)
 }
 
-func deleteTargets(targets []string) {
-	ordered := append([]string(nil), targets...)
-	sort.Slice(ordered, func(i, j int) bool {
-		return len(ordered[i]) > len(ordered[j])
-	})
-	for _, target := range ordered {
-		_ = os.RemoveAll(target)
-	}
-}
-
 func existingTargets(targets []string) []string {
 	remaining := make([]string, 0, len(targets))
 	for _, target := range targets {
@@ -511,74 +650,12 @@ func existingTargets(targets []string) []string {
 	return remaining
 }
 
-func clearAttributes(targets []string) {
-	attrib := filepath.Join(os.Getenv("SystemRoot"), "System32", "attrib.exe")
-	for _, target := range targets {
-		runQuiet(attrib, "-R", "-S", "-H", target)
-		if isDirectory(target) {
-			runQuiet(attrib, "-R", "-S", "-H", filepath.Join(target, "*"), "/S", "/D")
-		}
-	}
-}
-
-func resetPermissions(targets []string) {
-	icacls := filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
-	for _, target := range targets {
-		args := []string{target, "/reset", "/C", "/Q"}
-		if isDirectory(target) {
-			args = append(args, "/T")
-		}
-		runQuiet(icacls, args...)
-	}
-}
-
-func grantDeletionAccess(targets []string) {
-	icacls := filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
-	const administrators = "*S-1-5-32-544"
-
-	for _, target := range targets {
-		ownerArgs := []string{target, "/setowner", administrators, "/C", "/Q"}
-		grant := administrators + ":F"
-		if isDirectory(target) {
-			ownerArgs = append(ownerArgs, "/T")
-			grant = administrators + ":(OI)(CI)F"
-		}
-		runQuiet(icacls, ownerArgs...)
-
-		grantArgs := []string{target, "/grant:r", grant, "/C", "/Q"}
-		if isDirectory(target) {
-			grantArgs = append(grantArgs, "/T")
-		}
-		runQuiet(icacls, grantArgs...)
-	}
-}
-
-func isDirectory(path string) bool {
-	pointer, err := syscall.UTF16PtrFromString(path)
-	if err == nil {
-		attributes, _, _ := procGetFileAttrs.Call(uintptr(unsafe.Pointer(pointer)))
-		value := uint32(attributes)
-		if value != invalidFileAttributes {
-			return value&fileAttributeDirectory != 0
-		}
-	}
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
-func runQuiet(name string, args ...string) {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	_ = cmd.Run()
-}
-
 func isAdministrator() bool {
 	result, _, _ := procIsUserAnAdmin.Call()
 	return result != 0
 }
 
-func elevate(targets []string, allowSystem bool) int {
+func elevate(targets []string, opts options) int {
 	warn(fmt.Sprintf("%d target(s) remain; administrator rights are required.", len(targets)))
 	executable, err := os.Executable()
 	if err != nil {
@@ -586,37 +663,92 @@ func elevate(targets []string, allowSystem bool) int {
 		return 5
 	}
 
-	args := []string{"--elevated", "--confirmed"}
-	if allowSystem {
+	args := []string{"--elevated"}
+	if opts.permanent {
+		args = append(args, "--force")
+	}
+	if opts.allowSystem {
 		args = append(args, "--allow-system")
+	}
+	if opts.killBlockers {
+		args = append(args, "--kill-blockers")
+	}
+	if opts.noProgress {
+		args = append(args, "--no-progress")
+	}
+	if opts.background {
+		args = append(args, "--background")
+	}
+	if opts.statusFile != "" {
+		args = append(args, "--status-file", opts.statusFile)
+	}
+	if opts.responseFile != "" {
+		args = append(args, "--response-file", opts.responseFile)
+	}
+	if opts.cancelFile != "" {
+		args = append(args, "--cancel-file", opts.cancelFile)
+	}
+	if opts.cancelToken != "" {
+		args = append(args, "--cancel-token", opts.cancelToken)
+	}
+	if opts.timingFile != "" {
+		args = append(args, "--timing-file", opts.timingFile)
+	}
+	if opts.launcherPID > 0 {
+		args = append(args, "--launcher-pid", strconv.Itoa(opts.launcherPID))
 	}
 	args = append(args, "--")
 	args = append(args, targets...)
 
-	if sudo := windowsSudo(); sudo != "" {
-		info("Windows sudo is available and enabled; using sudo.")
-		cmd := exec.Command(sudo, append([]string{executable}, args...)...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		err := cmd.Run()
-		if err == nil {
-			return 0
+	if activeProgress != nil {
+		activeProgress.setMessage("Waiting for administrator approval")
+		activeProgress.close()
+	}
+
+	if !opts.background {
+		if sudo := windowsSudo(); sudo != "" {
+			info("Windows sudo is available and enabled; using sudo.")
+			cmd := exec.Command(sudo, append([]string{executable}, args...)...)
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			err := cmd.Run()
+			if err == nil {
+				return 0
+			}
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return exitErr.ExitCode()
+			}
+			warn("Windows sudo could not start forcey; falling back to the standard UAC prompt.")
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		warn("Windows sudo could not start forcey; falling back to the standard UAC prompt.")
 	}
 
 	info("Using the standard UAC prompt.")
-	code, err := shellExecuteRunAs(executable, args)
+	code, err := shellExecuteRunAs(executable, args, opts.background)
 	if err != nil {
 		fail(fmt.Sprintf("elevation failed: %v", err))
 		return 5
 	}
 	return code
+}
+
+// cancellationRequested accepts only a token issued by the GUI in its
+// private, random per-job directory.  This prevents another process from
+// cancelling an unrelated job by guessing a global file name.
+func cancellationRequested(opts options) bool {
+	if opts.cancelFile == "" || opts.cancelToken == "" {
+		return false
+	}
+	contents, err := os.ReadFile(opts.cancelFile)
+	return err == nil && strings.TrimSpace(string(contents)) == opts.cancelToken
+}
+
+func cancelled(reporter *progressReporter) int {
+	if reporter != nil {
+		reporter.cancelled("Cancelled. Items already moved to the Recycle Bin were not restored.")
+	}
+	return 1223 // ERROR_CANCELLED: distinct, Windows-recognisable cooperative cancellation code.
 }
 
 func windowsSudo() string {
@@ -652,17 +784,21 @@ func queryRegistryDword(key, name string) (uint64, bool) {
 	return value, err == nil
 }
 
-func shellExecuteRunAs(executable string, args []string) (int, error) {
+func shellExecuteRunAs(executable string, args []string, hidden bool) (int, error) {
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString(executable)
 	parameters, _ := syscall.UTF16PtrFromString(joinWindowsArgs(args))
 
+	show := int32(swShownormal)
+	if hidden {
+		show = 0
+	}
 	info := shellExecuteInfo{
 		fMask:        seeMaskNoCloseProcess,
 		lpVerb:       verb,
 		lpFile:       file,
 		lpParameters: parameters,
-		nShow:        swShownormal,
+		nShow:        show,
 	}
 	info.cbSize = uint32(unsafe.Sizeof(info))
 
@@ -714,8 +850,6 @@ func getHandleExecutable() (string, error) {
 		return "", err
 	}
 
-	temporary := path + ".download"
-	_ = os.Remove(temporary)
 	client := &http.Client{Timeout: 90 * time.Second}
 	response, err := client.Get("https://live.sysinternals.com/" + name)
 	if err != nil {
@@ -726,10 +860,11 @@ func getHandleExecutable() (string, error) {
 		return "", fmt.Errorf("Sysinternals download returned HTTP %d", response.StatusCode)
 	}
 
-	file, err := os.Create(temporary)
+	file, err := os.CreateTemp(directory, name+".*.download")
 	if err != nil {
 		return "", err
 	}
+	temporary := file.Name()
 	hash := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(file, hash), response.Body)
 	closeErr := file.Close()
@@ -748,6 +883,12 @@ func getHandleExecutable() (string, error) {
 	}
 	if err := os.Rename(temporary, path); err != nil {
 		_ = os.Remove(temporary)
+		// Another Forcey job may have completed the same authenticated
+		// download first. Reuse its verified cache entry instead of allowing
+		// the two jobs to interfere with one another.
+		if verifyAuthenticode(path) == nil {
+			return path, nil
+		}
 		return "", err
 	}
 	if err := verifyAuthenticode(path); err != nil {
@@ -816,40 +957,10 @@ func findLocks(handleExe string, targets []string) []handleLock {
 	return locks
 }
 
-func hasCriticalLock(locks []handleLock) bool {
-	critical := map[string]bool{
-		"system":       true,
-		"registry":     true,
-		"smss":         true,
-		"smss.exe":     true,
-		"csrss":        true,
-		"csrss.exe":    true,
-		"wininit":      true,
-		"wininit.exe":  true,
-		"services":     true,
-		"services.exe": true,
-		"lsass":        true,
-		"lsass.exe":    true,
-	}
-	for _, lock := range locks {
-		if critical[strings.ToLower(lock.process)] {
-			return true
-		}
-	}
-	return false
-}
-
-func closeLocks(handleExe string, locks []handleLock) {
-	for _, lock := range locks {
-		warn(fmt.Sprintf("Closing handle %s in %s (PID %d)", lock.handle, lock.process, lock.pid))
-		cmd := exec.Command(handleExe, "-accepteula", "-nobanner", "-c", lock.handle, "-p", strconv.Itoa(lock.pid), "-y")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Run()
-	}
-}
-
 func printDeleted(original, remaining []string) {
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+	}
 	remainingSet := map[string]bool{}
 	for _, target := range remaining {
 		remainingSet[strings.ToLower(target)] = true
@@ -862,6 +973,9 @@ func printDeleted(original, remaining []string) {
 }
 
 func printResults(original, remaining []string) {
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+	}
 	remainingSet := map[string]bool{}
 	for _, target := range remaining {
 		remainingSet[strings.ToLower(target)] = true
@@ -876,25 +990,97 @@ func printResults(original, remaining []string) {
 	}
 }
 
-func success(targets []string, level int) int {
+func success(targets []string, level int, permanent bool) int {
 	printResults(targets, nil)
-	fmt.Printf("✨ forcey deleted everything at force level %d.\n", level)
+	if activeProgress != nil {
+		activeProgress.complete(0, completionMessage(permanent, level))
+	}
+	fmt.Printf("✨ %s\n", successMessage(permanent, level))
 	return 0
 }
 
+func successMessage(permanent bool, level int) string {
+	if permanent {
+		return fmt.Sprintf("forcey permanently deleted everything at force level %d.", level)
+	}
+	return fmt.Sprintf("forcey moved everything to the Recycle Bin at force level %d.", level)
+}
+
+func completionMessage(permanent bool, level int) string {
+	if permanent {
+		return fmt.Sprintf("Permanent deletion completed at force level %d", level)
+	}
+	return fmt.Sprintf("Moved to Recycle Bin at force level %d", level)
+}
+
+func levelDescription(level int, permanent bool) string {
+	if permanent {
+		switch level {
+		case 1:
+			return "normal permanent deletion"
+		case 2:
+			return "clearing restrictive attributes and retrying permanent deletion"
+		case 3:
+			return "permanent deletion with administrator rights"
+		case 4:
+			return "administrator attribute cleanup and permanent deletion"
+		case 5:
+			return "resetting permissions and permanently deleting"
+		case 6:
+			return "taking ownership and permanently deleting"
+		default:
+			return "waiting for transient handles, then checking blockers before the final permanent retry"
+		}
+	}
+
+	switch level {
+	case 1:
+		return "moving targets to the Recycle Bin"
+	case 2:
+		return "clearing restrictive attributes and retrying the Recycle Bin"
+	case 3:
+		return "moving targets to the Recycle Bin with administrator rights"
+	case 4:
+		return "administrator attribute cleanup and Recycle Bin retry"
+	case 5:
+		return "resetting permissions and retrying the Recycle Bin"
+	case 6:
+		return "taking ownership and retrying the Recycle Bin"
+	default:
+		return "waiting for transient handles, then checking blockers before the final Recycle Bin retry"
+	}
+}
+
 func stage(level int, description string) {
+	timingMark(fmt.Sprintf("level-%d:%s", level, description))
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+		activeProgress.beginStage(level, description)
+	}
 	fmt.Println()
 	fmt.Printf("[forcey] Level %d/7: %s\n", level, description)
 }
 
 func info(message string) {
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+		activeProgress.setMessage(cleanStatusMessage(message))
+	}
 	fmt.Printf("[forcey] %s\n", message)
 }
 
 func warn(message string) {
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+		activeProgress.setMessage(cleanStatusMessage(message))
+	}
 	fmt.Printf("[forcey] %s\n", message)
 }
 
 func fail(message string) {
+	if activeProgress != nil {
+		activeProgress.beforeLog()
+		activeProgress.failed(1, cleanStatusMessage(message))
+	}
 	fmt.Fprintf(os.Stderr, "[forcey] %s\n", message)
 }
