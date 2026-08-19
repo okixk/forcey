@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -122,6 +123,8 @@ type iFileOperationProgressSink struct {
 	base        float64
 	span        float64
 	currentPath string
+	failedPath  string
+	failedHR    uint32
 }
 
 type iFileOperationProgressSinkVTable struct {
@@ -146,6 +149,8 @@ type iFileOperationProgressSinkVTable struct {
 	resumeTimer      uintptr
 }
 
+var transientRecycleNoticeShown bool
+
 func recycleTargets(targets []string) {
 	if len(targets) == 0 {
 		return
@@ -160,6 +165,7 @@ func recycleTargets(targets []string) {
 
 	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
 	if !hresultSucceeded(hr) {
+		warn(fmt.Sprintf("CoInitializeEx failed: 0x%08X", uint32(hr)))
 		return
 	}
 	defer procCoUninitialize.Call()
@@ -184,7 +190,27 @@ func recycleTargets(targets []string) {
 		}
 		var pinner runtime.Pinner
 		pinner.Pin(sink)
-		_ = recyclePaths([]string{target}, sink)
+		slowNotice := time.AfterFunc(2*time.Second, func() {
+			if activeProgress != nil {
+				activeProgress.setMessage("Windows is taking longer than usual with this operation. Forcey is still working - no action needed.")
+			}
+		})
+		err := recyclePaths([]string{target}, sink)
+		slowNotice.Stop()
+		if err != nil {
+			if sink != nil && sink.failedHR == 0x80270021 {
+				if activeProgress != nil {
+					activeProgress.setMessage("Windows seems to be busy with these files. Forcey is still working - no action needed.")
+				}
+				if !transientRecycleNoticeShown {
+					warn("Windows seems to be busy with these files.")
+					info("This can happen briefly after copying, extracting, downloading, or scanning many files.")
+					info("Forcey is still working - no action needed.")
+					transientRecycleNoticeShown = true
+				}
+			}
+			warn(fmt.Sprintf("Recycle Bin attempt failed for %q: %v", target, err))
+		}
 		pinner.Unpin()
 		if activeProgress != nil {
 			activeProgress.estimate(target, base+span)
@@ -251,11 +277,20 @@ func recyclePaths(paths []string, sink *iFileOperationProgressSink) error {
 	if !hresultSucceeded(abortedHR) {
 		return fmt.Errorf("IFileOperation.GetAnyOperationsAborted failed: 0x%08X", uint32(abortedHR))
 	}
-	if aborted != 0 || uint32(performHR) == hresultCancelled || (activeCancellationCheck != nil && activeCancellationCheck()) {
-		return fmt.Errorf("Recycle Bin operation was cancelled")
+	if activeCancellationCheck != nil && activeCancellationCheck() {
+		return fmt.Errorf("Recycle Bin operation was cancelled by Forcey")
+	}
+	if sink != nil && sink.failedHR != 0 {
+		return fmt.Errorf("Recycle Bin deletion failed for %q: HRESULT 0x%08X", sink.failedPath, sink.failedHR)
+	}
+	if uint32(performHR) == hresultCancelled {
+		return fmt.Errorf("Windows Shell reported cancellation: HRESULT 0x%08X", uint32(performHR))
 	}
 	if !hresultSucceeded(performHR) {
 		return fmt.Errorf("IFileOperation.PerformOperations failed: 0x%08X", uint32(performHR))
+	}
+	if aborted != 0 {
+		return fmt.Errorf("Windows Shell aborted one or more Recycle Bin operations (PerformOperations HRESULT 0x%08X)", uint32(performHR))
 	}
 	runtime.KeepAlive(sink)
 	return nil
@@ -338,14 +373,26 @@ func progressSinkPreDeleteItem(this, flags, item uintptr) uintptr {
 
 func progressSinkPostDeleteItem(this, flags, item, result, createdItem uintptr) uintptr {
 	sink := progressSinkFromThis(this)
-	path := shellItemFileSystemPath(item)
-	if sink == nil || sink.reporter == nil || !hresultSucceeded(result) {
+	if sink == nil {
 		return 0
 	}
+
+	path := shellItemFileSystemPath(item)
 	if path == "" {
 		path = sink.currentPath
 	}
-	sink.reporter.advance(path, 0)
+
+	if !hresultSucceeded(result) {
+		if sink.failedHR == 0 {
+			sink.failedHR = uint32(result)
+			sink.failedPath = path
+		}
+		return 0
+	}
+
+	if sink.reporter != nil {
+		sink.reporter.advance(path, 0)
+	}
 	return 0
 }
 
